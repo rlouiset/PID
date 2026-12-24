@@ -1,13 +1,19 @@
 """
-Top-k Food101 test samples where pointwise source redundancy and pointwise
-mechanistic (CCS) redundancy disagree most.
+Top-k Food101 test samples where pointwise source and mechanistic redundancy
+disagree most, keeping only samples that are extreme on EVERY seed.
 
-Input: the .npz written by food101_comm_ccs_pid.py.
+Definitions (paper Sec. 3.2.1): r = sign-filtered pointwise I_min (Eq. 3),
+r_src = min_m i(z^R_m; y) (Eq. 8), r_mech = r - r_src. No pointwise clipping:
+r_mech can be negative per sample (the E.2 correction is distribution-level only).
+
+Input: one .npz per seed, written by food101_comm_ccs_pid.py (same test set).
 Output: <out>.html (image grid with recipe titles + values) and <out>.csv.
 
 Usage:
-  python food101/food101_redundancy_examples.py food101_pointwise_convnext_roberta_seed0.npz \
-      [--k 10] [--only-correct] [--out food101_redundancy_examples]
+  python food101/food101_redundancy_examples.py \
+      food101_pointwise_convnext_roberta_seed0.npz food101_pointwise_convnext_roberta_seed1.npz \
+      [--k 10] [--stable-pct 10] [--only-correct] [--min-R 1.0] [--leak none partial]
+      [--allow-negative-mech]
 """
 import argparse
 import base64
@@ -19,31 +25,84 @@ import os
 import numpy as np
 from PIL import Image
 
+from food101_title_leakage import leak_level  # same folder as this script
+
 ap = argparse.ArgumentParser()
-ap.add_argument("npz")
+ap.add_argument("npz", nargs="+", help="One pointwise .npz per seed")
 ap.add_argument("--k", type=int, default=10)
+ap.add_argument("--stable-pct", type=float, default=10.0,
+                help="A sample is kept for a list only if it is in the top (or bottom) "
+                     "this-many percent of the filtered pool on every seed")
 ap.add_argument("--only-correct", action="store_true",
-                help="Restrict to samples the joint model classifies correctly")
+                help="Keep only samples the joint model classifies correctly on every seed")
+ap.add_argument("--min-R", type=float, default=1.0,
+                help="Keep only samples whose total redundancy r is at least this many nats on every seed")
+ap.add_argument("--leak", choices=["full", "partial", "none"], nargs="+", default=None,
+                help="Keep only titles with these class-name leak levels (see food101_title_leakage.py)")
+ap.add_argument("--allow-negative-mech", action="store_true",
+                help="Keep samples with r_src > r (negative r_mech) on some seed; excluded by default "
+                     "because the two estimators then disagree rather than showing pure source redundancy")
 ap.add_argument("--img-root", default=None, help="Override the image root stored in the npz")
 ap.add_argument("--out", default="food101_redundancy_examples")
 args = ap.parse_args()
 
-z = np.load(args.npz, allow_pickle=False)
+zs = [np.load(p, allow_pickle=False) for p in args.npz]
+z = zs[0]
+for p, zi in zip(args.npz[1:], zs[1:]):
+    if not np.array_equal(zi["filenames"], z["filenames"]):
+        raise SystemExit(f"{p} is not on the same test set (sample order differs) as {args.npz[0]}")
 img_root = args.img_root or str(z["img_root"])
-src, mech = z["src_red"], z["mech_red"]
-gap = src - mech  # both in nats, same scale
+S, N = len(zs), len(z["filenames"])
 
-pool = np.arange(len(gap))
+R_s    = np.stack([zi["mech_red"] for zi in zs])   # npz field name: total redundancy r (Eq. 3)
+src_s  = np.stack([zi["src_red"] for zi in zs])
+mech_s = R_s - src_s
+gap_s  = src_s - mech_s
+R, src, mech, gap = (a.mean(0) for a in (R_s, src_s, mech_s, gap_s))
+ce = {k: np.stack([zi[k] for zi in zs]).mean(0) for k in ("mod0_ce", "mod1_ce", "joint_ce")}
+correct_s = np.stack([zi["joint_pred"] == zi["labels"] for zi in zs])
+
+
+def spearman(a, b):
+    ra, rb = np.argsort(np.argsort(a)), np.argsort(np.argsort(b))
+    return np.corrcoef(ra, rb)[0, 1]
+
+
+for s, p in enumerate(args.npz):
+    print(f"[{os.path.basename(p)}] mean r={R_s[s].mean():.3f}  r_src={src_s[s].mean():.3f}  "
+          f"source fraction={src_s[s].mean() / max(R_s[s].mean(), 1e-12):.1%} (paper Table 5: 57%)  "
+          f"r_mech<0 on {np.mean(mech_s[s] < 0):.1%}  r=0 on {np.mean(R_s[s] == 0):.1%}")
+if S > 1:
+    print("Cross-seed Spearman (seed 0 vs others):")
+    for s in range(1, S):
+        print(f"  seed{s}: r={spearman(R_s[0], R_s[s]):.3f}  r_src={spearman(src_s[0], src_s[s]):.3f}  "
+              f"r_mech={spearman(mech_s[0], mech_s[s]):.3f}  gap={spearman(gap_s[0], gap_s[s]):.3f}")
+else:
+    print("Only one seed given: no stability filter is applied beyond that seed's own ranking.")
+
+leak = np.array([leak_level(str(t), str(c)) for t, c in zip(z["titles"], z["classes"])])
+pool = np.arange(N)
 if args.only_correct:
-    pool = pool[z["joint_pred"] == z["labels"]]
+    pool = pool[correct_s[:, pool].all(0)]
+pool = pool[(R_s[:, pool] >= args.min_R).all(0)]
+if not args.allow_negative_mech:
+    pool = pool[(mech_s[:, pool] >= 0).all(0)]
+if args.leak:
+    pool = pool[np.isin(leak[pool], args.leak)]
+if len(pool) == 0:
+    raise SystemExit("No samples left after filters: loosen --min-R / --leak / --only-correct.")
+
+# Per-seed percentile of the gap within the filtered pool (0 = most mechanistic, 100 = most source).
+pct = np.stack([100.0 * np.argsort(np.argsort(g[pool])) / max(len(pool) - 1, 1) for g in gap_s])
+hi = pool[(pct >= 100 - args.stable_pct).all(0)]
+lo = pool[(pct <= args.stable_pct).all(0)]
+print(f"pool after filters: {len(pool)}  stable source-dominated: {len(hi)}  "
+      f"stable mechanistic-dominated: {len(lo)}  (top/bottom {args.stable_pct:g}% on all {S} seed(s))")
 
 selections = {
-    "High source, low mechanistic redundancy": pool[np.argsort(-gap[pool])][: args.k],
-    "High mechanistic, low source redundancy": pool[np.argsort(gap[pool])][: args.k],
+    "High source, low mechanistic redundancy": hi[np.argsort(-gap[hi])][: args.k],
+    "High mechanistic, low source redundancy": lo[np.argsort(gap[lo])][: args.k],
 }
-
-print(f"N={len(gap)}  mean src_red={src.mean():.3f}  mean mech_red={mech.mean():.3f}  "
-      f"spearman={np.corrcoef(np.argsort(np.argsort(src)), np.argsort(np.argsort(mech)))[0,1]:.3f}")
 
 
 def thumb(path, size=224):
@@ -58,29 +117,39 @@ def thumb(path, size=224):
         return ""
 
 
+def rng(a, i):
+    return f"{a[:, i].min():.2f}–{a[:, i].max():.2f}" if S > 1 else f"{a[0, i]:.2f}"
+
+
 rows, sections = [], []
 for name, idxs in selections.items():
-    print(f"\n== {name} ==")
+    print(f"\n== {name} ({len(idxs)}) ==")
     cards = []
     for rank, i in enumerate(idxs, 1):
         cls, fn, title = str(z["classes"][i]), str(z["filenames"][i]), str(z["titles"][i])
         pred = str(z["class_names"][z["joint_pred"][i]])
-        print(f"{rank:2d}. [{cls}] src={src[i]:.3f} mech={mech[i]:.3f}  {title}")
-        rows.append(dict(selection=name, rank=rank, index=int(i), cls=cls, pred=pred,
-                         filename=fn, title=title, src_red=float(src[i]),
-                         mech_red=float(mech[i]), gap=float(gap[i]),
-                         img_ce=float(z["mod0_ce"][i]), txt_ce=float(z["mod1_ce"][i]),
-                         joint_ce=float(z["joint_ce"][i])))
+        print(f"{rank:2d}. [{cls}] r={R[i]:.3f} src={src[i]:.3f} mech={mech[i]:.3f} leak={leak[i]}  {title}")
+        rows.append(dict(selection=name, rank=rank, index=int(i), cls=cls, pred_seed0=pred,
+                         filename=fn, title=title, leak=str(leak[i]),
+                         R=float(R[i]), src_red=float(src[i]), mech_red=float(mech[i]), gap=float(gap[i]),
+                         **{f"src_red_seed{s}": float(src_s[s, i]) for s in range(S)},
+                         **{f"mech_red_seed{s}": float(mech_s[s, i]) for s in range(S)},
+                         img_ce=float(ce["mod0_ce"][i]), txt_ce=float(ce["mod1_ce"][i]),
+                         joint_ce=float(ce["joint_ce"][i])))
         cards.append(f"""<figure><img src="{thumb(os.path.join(img_root, cls, fn))}" alt="">
 <figcaption><b>{rank}. {html.escape(cls)}</b>{'' if pred == cls else f' <span class=bad>(pred: {html.escape(pred)})</span>'}<br>
-<span class=t>{html.escape(title)}</span><br>
-source R = {src[i]:.2f} · mech R = {mech[i]:.2f}<br>
-CE img {z['mod0_ce'][i]:.2f} · txt {z['mod1_ce'][i]:.2f} · joint {z['joint_ce'][i]:.2f}</figcaption></figure>""")
+<span class=t>{html.escape(title)}</span> <small>[leak: {leak[i]}]</small><br>
+r = {R[i]:.2f} = source {src[i]:.2f} + mech {mech[i]:.2f}<br>
+<small>across seeds: source {rng(src_s, i)} · mech {rng(mech_s, i)}</small><br>
+CE img {ce['mod0_ce'][i]:.2f} · txt {ce['mod1_ce'][i]:.2f} · joint {ce['joint_ce'][i]:.2f}</figcaption></figure>""")
+    if not cards:
+        cards.append("<p>No sample passes the stability filter: raise --stable-pct.</p>")
     sections.append(f"<h2>{name}</h2><div class=grid>{''.join(cards)}</div>")
 
-with open(args.out + ".csv", "w", newline="") as f:
-    w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
-    w.writeheader(); w.writerows(rows)
+if rows:
+    with open(args.out + ".csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w.writeheader(); w.writerows(rows)
 
 with open(args.out + ".html", "w") as f:
     f.write(f"""<!doctype html><meta charset=utf-8><title>Food101 redundancy examples</title>
@@ -89,6 +158,10 @@ with open(args.out + ".html", "w") as f:
 figure{{margin:0}} img{{width:100%;aspect-ratio:1;object-fit:cover;border-radius:6px}}
 .t{{color:#444}} .bad{{color:#b00}}</style>
 <h1>Food101: source vs mechanistic redundancy</h1>
-<p>{html.escape(os.path.basename(args.npz))} · values in nats (H(Y) − CE) · {'correct joint predictions only' if args.only_correct else 'all test samples'}</p>
+<p>{S} seed(s): {html.escape(', '.join(os.path.basename(p) for p in args.npz))} ·
+values in nats, mean over seeds; r_mech = r − r_source ·
+{'' if args.allow_negative_mech else 'r_mech ≥ 0 on every seed · '}kept if in top/bottom {args.stable_pct:g}% on every seed · r ≥ {args.min_R:g} on every seed ·
+{'correct on every seed' if args.only_correct else 'all test samples'} ·
+leak: {', '.join(args.leak) if args.leak else 'any'}</p>
 {''.join(sections)}""")
-print(f"\nWrote {args.out}.html and {args.out}.csv")
+print(f"\nWrote {args.out}.html" + (f" and {args.out}.csv" if rows else ""))

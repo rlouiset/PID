@@ -770,7 +770,7 @@ if __name__ == "__main__":
     y_pred_dict = return_redundancy_test_performances(
         X_train, X_val, X_test,
         y_train.long(), y_val.long(), y_test.long(),
-        f"food101_{args.img_encoder}_{args.txt_encoder}",
+        f"food101_{args.img_encoder}_{args.txt_encoder}_seed{args.seed}",
         distribution_target="categorical",
         num_classes=NUM_CLASSES,
     )
