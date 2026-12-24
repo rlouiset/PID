@@ -28,8 +28,10 @@ mkdir -p "$RUN_DIR" && cd "$RUN_DIR"
 
 DATASETS=$SCRATCH/datasets   # Food101 is too big for $WORK quota
 SEED=${SEED:-0}
-# Models are NOT saved by default (empty MODEL). Set MODEL=<path> to save/reuse one.
-MODEL=${MODEL:-}
+# The model is saved here after training, and reused (training skipped) if it
+# already exists. Set MODEL=<path> to use another one.
+mkdir -p "$SCRATCH/food101_models"
+MODEL=${MODEL:-$SCRATCH/food101_models/food101_ccs_seed${SEED}.pth}
 
 srun python3 "$PID_DIR"/food101/food101_comm_ccs_pid.py \
     --data-root "$DATASETS/Food101" \

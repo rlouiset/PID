@@ -85,6 +85,9 @@ parser.add_argument("--mod0",         default="image", type=str)
 parser.add_argument("--mod1",         default="text",  type=str)
 parser.add_argument("--num-classes",  default=101, type=int)
 parser.add_argument("--seed", default=0, type=int)
+parser.add_argument("--pointwise-out", default=None, type=str,
+                    help="Where to save pointwise PID values (.npz); "
+                         "default: food101_pointwise_<img>_<txt>_seed<S>.npz in cwd")
 args = parser.parse_args()
 
 # ─── Seeding ─────────────────────────────────────────────────────────────────
@@ -810,3 +813,32 @@ if __name__ == "__main__":
     print(np.mean(pid_source, axis=0))
     pid_norm = normalize_pid(pid_source)
     print("After correction Normalised mean:", np.mean(pid_norm, axis=0))
+
+    # ========= 11. SAVE POINTWISE VALUES =========
+    # Test loader is not shuffled, so row i == testdata.dataset.samples[i].
+    hy_pt     = (-log_py).numpy()
+    src_ce_pt = ce_per_sample(targets, F.softmax(d["source_redundancy_preds"], dim=1)).numpy()
+    samples   = testdata.dataset.samples
+    idx_to_class = {v: k for k, v in class_to_idx.items()}
+    out = args.pointwise_out or (
+        f"food101_pointwise_{args.img_encoder}_{args.txt_encoder}_seed{args.seed}.npz")
+    np.savez(
+        out,
+        filenames=np.array([s[0] for s in samples]),
+        titles=np.array([s[1] for s in samples]),
+        classes=np.array([s[2] for s in samples]),
+        img_root=os.path.join(args.data_root, "images", "test"),
+        labels=targets.numpy(),
+        joint_pred=d["pred_joint"].argmax(1).numpy(),
+        hy=hy_pt,
+        joint_ce=ce_per_sample(targets, F.softmax(d["pred_joint"], dim=1)).numpy(),
+        mod0_ce=ce_list[0].numpy(),
+        mod1_ce=ce_list[1].numpy(),
+        mech_red_ce=d["redundancy_pointwise_ce"],   # CCS (mechanistic) redundancy
+        src_red_ce=src_ce_pt,                       # source redundancy
+        mech_red=hy_pt - d["redundancy_pointwise_ce"],
+        src_red=hy_pt - src_ce_pt,
+        pid_source=pid_source,                      # [U0, U1, R, S] after correction
+        class_names=np.array([idx_to_class[i] for i in range(len(idx_to_class))]),
+    )
+    print(f"\nSaved pointwise values to {os.path.abspath(out)}")
