@@ -14,7 +14,21 @@ import argparse
 import csv
 import html
 import re
+import unicodedata
 from collections import Counter, defaultdict
+
+
+def _clean(text):
+    """Undo HTML entities and literal '\\xc3\\xa8'-style escapes, then strip accents."""
+    text = html.unescape(text)
+    if "\\x" in text:
+        try:
+            raw = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), text)
+            text = raw.encode("latin-1").decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            pass
+    text = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in text if not unicodedata.combining(c))
 
 
 def _words(text):
@@ -31,7 +45,13 @@ def _words(text):
 def leak_level(title, cls):
     """'full', 'partial' or 'none' (see module docstring)."""
     cls_words = [w for w in cls.lower().split("_") if w not in {"and", "de", "a", "la"}]
-    t = _words(html.unescape(title))
+    clean = _clean(title)
+    t = _words(clean)
+    # Class written as one word ("cupcake" for cup_cakes, "hotdog" for hot_dog).
+    squashed = re.sub(r"[^a-z0-9]", "", clean.lower())
+    joined = "".join(cls_words)
+    if len(cls_words) > 1 and any(v in squashed for v in (joined, joined.rstrip("s"))):
+        return "full"
     hits = sum(any(v in t for v in _words(w)) for w in cls_words)
     return "full" if hits == len(cls_words) else ("partial" if hits else "none")
 
@@ -52,7 +72,7 @@ if __name__ == "__main__":
             lvl = leak_level(title, cls)
             per_cls[cls][lvl] += 1
             if lvl == "none" and len(examples[cls]) < args.show:
-                examples[cls].append(html.unescape(title))
+                examples[cls].append(_clean(title))
 
     tot = sum(per_cls.values(), Counter())
     n = sum(tot.values())

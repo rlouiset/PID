@@ -13,12 +13,13 @@ Usage:
   python food101/food101_redundancy_examples.py \
       food101_pointwise_convnext_roberta_seed0.npz food101_pointwise_convnext_roberta_seed1.npz \
       [--k 10] [--stable-pct 10] [--only-correct] [--min-R 1.0] [--leak none partial]
-      [--allow-negative-mech]
+      [--allow-negative-mech] [--train-csv PATH] [--min-train-dup N]
 """
 import argparse
 import base64
 import csv
 import html
+from collections import Counter
 import io
 import os
 
@@ -42,6 +43,11 @@ ap.add_argument("--leak", choices=["full", "partial", "none"], nargs="+", defaul
 ap.add_argument("--allow-negative-mech", action="store_true",
                 help="Keep samples with r_src > r (negative r_mech) on some seed; excluded by default "
                      "because the two estimators then disagree rather than showing pure source redundancy")
+ap.add_argument("--train-csv", default=None,
+                help="train_titles.csv used to count how often each test title appears in training "
+                     "(default: <data_root>/texts/train_titles.csv, derived from the npz image root)")
+ap.add_argument("--min-train-dup", type=int, default=0,
+                help="Keep only titles that appear at least this many times in training")
 ap.add_argument("--img-root", default=None, help="Override the image root stored in the npz")
 ap.add_argument("--out", default="food101_redundancy_examples")
 args = ap.parse_args()
@@ -81,6 +87,29 @@ else:
     print("Only one seed given: no stability filter is applied beyond that seed's own ranking.")
 
 leak = np.array([leak_level(str(t), str(c)) for t, c in zip(z["titles"], z["classes"])])
+
+# How often each test title appears verbatim in the training CSV, and with the same class.
+# Titles are processed as in Food101Dataset (strip + html.unescape), as stored in the npz.
+train_csv = args.train_csv or os.path.join(os.path.dirname(os.path.dirname(img_root.rstrip("/"))),
+                                           "texts", "train_titles.csv")
+if os.path.isfile(train_csv):
+    tr_title, tr_pair = Counter(), Counter()
+    with open(train_csv, encoding="utf-8") as f:
+        for row in csv.reader(f):
+            if len(row) < 3:
+                continue
+            t = html.unescape(row[1].strip())
+            tr_title[t] += 1
+            tr_pair[(t, row[2].strip())] += 1
+    dup = np.array([tr_title[str(t)] for t in z["titles"]])
+    dup_same = np.array([tr_pair[(str(t), str(c))] for t, c in zip(z["titles"], z["classes"])])
+    print(f"train duplicates ({train_csv}): {np.mean(dup > 0):.1%} of test titles appear in training; "
+          f"{np.mean(dup >= 10):.1%} appear 10+ times")
+else:
+    if args.min_train_dup:
+        raise SystemExit(f"--min-train-dup needs the training titles, not found at {train_csv} (use --train-csv)")
+    print(f"No training titles at {train_csv}: duplicate counts not shown (use --train-csv)")
+    dup = dup_same = None
 pool = np.arange(N)
 if args.only_correct:
     pool = pool[correct_s[:, pool].all(0)]
@@ -89,6 +118,8 @@ if not args.allow_negative_mech:
     pool = pool[(mech_s[:, pool] >= 0).all(0)]
 if args.leak:
     pool = pool[np.isin(leak[pool], args.leak)]
+if args.min_train_dup:
+    pool = pool[dup[pool] >= args.min_train_dup]
 if len(pool) == 0:
     raise SystemExit("No samples left after filters: loosen --min-R / --leak / --only-correct.")
 
@@ -128,9 +159,11 @@ for name, idxs in selections.items():
     for rank, i in enumerate(idxs, 1):
         cls, fn, title = str(z["classes"][i]), str(z["filenames"][i]), str(z["titles"][i])
         pred = str(z["class_names"][z["joint_pred"][i]])
-        print(f"{rank:2d}. [{cls}] r={R[i]:.3f} src={src[i]:.3f} mech={mech[i]:.3f} leak={leak[i]}  {title}")
+        print(f"{rank:2d}. [{cls}] r={R[i]:.3f} src={src[i]:.3f} mech={mech[i]:.3f} leak={leak[i]}{'' if dup is None else f' train_dup={dup[i]}({dup_same[i]} same class)'}  {title}")
         rows.append(dict(selection=name, rank=rank, index=int(i), cls=cls, pred_seed0=pred,
                          filename=fn, title=title, leak=str(leak[i]),
+                         train_dup=None if dup is None else int(dup[i]),
+                         train_dup_same_class=None if dup is None else int(dup_same[i]),
                          R=float(R[i]), src_red=float(src[i]), mech_red=float(mech[i]), gap=float(gap[i]),
                          **{f"src_red_seed{s}": float(src_s[s, i]) for s in range(S)},
                          **{f"mech_red_seed{s}": float(mech_s[s, i]) for s in range(S)},
@@ -138,7 +171,7 @@ for name, idxs in selections.items():
                          joint_ce=float(ce["joint_ce"][i])))
         cards.append(f"""<figure><img src="{thumb(os.path.join(img_root, cls, fn))}" alt="">
 <figcaption><b>{rank}. {html.escape(cls)}</b>{'' if pred == cls else f' <span class=bad>(pred: {html.escape(pred)})</span>'}<br>
-<span class=t>{html.escape(title)}</span> <small>[leak: {leak[i]}]</small><br>
+<span class=t>{html.escape(title)}</span> <small>[leak: {leak[i]}{'' if dup is None else f' · in training {dup[i]}× ({dup_same[i]}× same class)'}]</small><br>
 r = {R[i]:.2f} = source {src[i]:.2f} + mech {mech[i]:.2f}<br>
 <small>across seeds: source {rng(src_s, i)} · mech {rng(mech_s, i)}</small><br>
 CE img {ce['mod0_ce'][i]:.2f} · txt {ce['mod1_ce'][i]:.2f} · joint {ce['joint_ce'][i]:.2f}</figcaption></figure>""")
@@ -162,6 +195,6 @@ figure{{margin:0}} img{{width:100%;aspect-ratio:1;object-fit:cover;border-radius
 values in nats, mean over seeds; r_mech = r − r_source ·
 {'' if args.allow_negative_mech else 'r_mech ≥ 0 on every seed · '}kept if in top/bottom {args.stable_pct:g}% on every seed · r ≥ {args.min_R:g} on every seed ·
 {'correct on every seed' if args.only_correct else 'all test samples'} ·
-leak: {', '.join(args.leak) if args.leak else 'any'}</p>
+leak: {', '.join(args.leak) if args.leak else 'any'}{f' · title seen ≥ {args.min_train_dup}× in training' if args.min_train_dup else ''}</p>
 {''.join(sections)}""")
 print(f"\nWrote {args.out}.html" + (f" and {args.out}.csv" if rows else ""))
